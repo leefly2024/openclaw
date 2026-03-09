@@ -670,9 +670,6 @@ function splitMarkdownIRPreserveWhitespace(ir: MarkdownIR, limit: number): Markd
       links: sliceLinkSpans(ir.links, cursor, end),
     });
     cursor = end;
-    while (cursor < ir.text.length && /\s/.test(ir.text[cursor] ?? "")) {
-      cursor += 1;
-    }
   }
   return chunks;
 }
