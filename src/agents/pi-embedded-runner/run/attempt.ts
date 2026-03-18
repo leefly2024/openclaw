@@ -115,6 +115,7 @@ import { getDmHistoryLimitFromSessionKey, limitHistoryTurns } from "../history.j
 import { log } from "../logger.js";
 import { buildEmbeddedMessageActionDiscoveryInput } from "../message-action-discovery-input.js";
 import { buildModelAliasLines } from "../model.js";
+import { createRateLimitRetryStreamWrapper } from "../rate-limit-retry-stream-wrapper.js";
 import {
   clearActiveEmbeddedRun,
   type EmbeddedPiQueueHandle,
@@ -2125,6 +2126,16 @@ export async function runEmbeddedAttempt(
           activeSession.agent.streamFn,
         );
       }
+
+      // Outermost wrapper: transparently retry on HTTP 429 (rate limit) before
+      // the error propagates to the agent loop / run loop. Applied to all
+      // providers — the wrapper is a no-op for non-429 errors.
+      // Use runAbortController.signal (not params.abortSignal) so that the
+      // backoff sleep is interrupted by both timeout and user-triggered abort.
+      activeSession.agent.streamFn = createRateLimitRetryStreamWrapper(
+        activeSession.agent.streamFn,
+        runAbortController.signal,
+      );
 
       try {
         const prior = await sanitizeSessionHistory({
