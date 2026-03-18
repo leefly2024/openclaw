@@ -2,6 +2,14 @@ import { resolveOpenClawAgentDir } from "../agents/agent-paths.js";
 import { upsertAuthProfile } from "../agents/auth-profiles.js";
 import type { SecretInput } from "../config/types.secrets.js";
 import { KILOCODE_DEFAULT_MODEL_REF } from "../providers/kilocode-shared.js";
+export { CLOUDFLARE_AI_GATEWAY_DEFAULT_MODEL_REF } from "../agents/cloudflare-ai-gateway.js";
+export {
+  GIGACHAT_DEFAULT_MODEL_REF,
+  MISTRAL_DEFAULT_MODEL_REF,
+  XAI_DEFAULT_MODEL_REF,
+  MODELSTUDIO_DEFAULT_MODEL_REF,
+} from "../commands/onboard-auth.models.js";
+export { KILOCODE_DEFAULT_MODEL_REF };
 import {
   buildApiKeyCredential,
   type ApiKeyStorageOptions,
@@ -10,8 +18,6 @@ import {
 } from "./provider-auth-helpers.js";
 
 const resolveAuthAgentDir = (agentDir?: string) => agentDir ?? resolveOpenClawAgentDir();
-
-export { KILOCODE_DEFAULT_MODEL_REF };
 export {
   buildApiKeyCredential,
   type ApiKeyStorageOptions,
@@ -332,7 +338,20 @@ export async function setMistralApiKey(
   });
 }
 
-export async function setKilocodeApiKey(
+export async function setGigachatApiKey(
+  key: SecretInput,
+  agentDir?: string,
+  options?: ApiKeyStorageOptions,
+  metadata?: Record<string, string>,
+) {
+  upsertAuthProfile({
+    profileId: "gigachat:default",
+    credential: buildApiKeyCredential("gigachat", key, metadata, options),
+    agentDir: resolveAuthAgentDir(agentDir),
+  });
+}
+
+export function setKilocodeApiKey(
   key: SecretInput,
   agentDir?: string,
   options?: ApiKeyStorageOptions,

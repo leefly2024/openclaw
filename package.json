@@ -709,6 +709,7 @@
     "express": "^5.2.1",
     "file-type": "21.3.3",
     "gaxios": "7.1.4",
+    "gigachat": "^0.0.18",
     "grammy": "^1.41.1",
     "hono": "4.12.8",
     "https-proxy-agent": "^8.0.0",
