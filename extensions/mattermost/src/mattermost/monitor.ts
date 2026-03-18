@@ -1633,16 +1633,28 @@ export async function monitorMattermostProvider(opts: MonitorMattermostOpts = {}
           if (isFinal) {
             stopPatchInterval();
             // Capture and clear the stream ID so normal delivery below can proceed.
-            // If the reply target diverged we hold the orphan ID and delete it
-            // *after* the replacement message is successfully sent (see below).
-            const orphanedStreamId = replyTargetDiverged ? streamMessageId : null;
+            // streamMessageId is non-null here when:
+            //   (a) reply target diverged — orphan needs delete-after-delivery below, or
+            //   (b) final payload has no text (media-only) — streamed preview is orphaned.
+            const orphanedStreamId = streamMessageId;
             streamMessageId = null;
             pendingPatchText = "";
             lastSentText = "";
             patchSending = false;
 
-            if (!orphanedStreamId) {
-              // No divergence — fall through to normal delivery.
+            // Media-only final with an existing stream post: delete the orphaned
+            // text-preview now (before media delivery) so the channel does not show
+            // stale partial text alongside the attachment.
+            if (orphanedStreamId && !replyTargetDiverged && !payload.text) {
+              try {
+                await deleteMattermostPost(blockStreamingClient!, orphanedStreamId);
+              } catch {
+                // Ignore — media delivery still proceeds.
+              }
+            }
+
+            if (!orphanedStreamId || !replyTargetDiverged) {
+              // No divergence (or no stream post) — fall through to normal delivery.
             } else {
               // Divergent target: deliver to the correct thread first, then clean
               // up the orphan. If delivery fails the user keeps the partial preview.
@@ -1741,25 +1753,28 @@ export async function monitorMattermostProvider(opts: MonitorMattermostOpts = {}
                   const finalizeId = streamMessageId;
                   const finalizeText = pendingPatchText;
 
-                  // Reset immediately — new onPartialReply calls will create a fresh message.
-                  // Also reset patchSending so a slow in-flight patch from this turn
-                  // does not block the schedulePatch interval of the next turn.
+                  // Reset text state immediately so new onPartialReply calls create a
+                  // fresh message for the next turn. Keep patchSending as-is until
+                  // after the wait loop below — clearing it first would make the wait
+                  // a no-op and allow the old in-flight PATCH to overwrite the post
+                  // after the finalization PATCH completes.
                   streamMessageId = null;
                   pendingPatchText = "";
                   lastSentText = "";
-                  patchSending = false;
                   // Guard: pendingPatchText is set only by the interval which requires
                   // non-empty text, so finalizeText is always non-empty here in practice.
-                  // Moving the guard before the increment avoids any ambiguity about
-                  // whether streamedTurnCount could be left inflated without a matching
-                  // finalization (the concern raised in review).
-                  if (!finalizeText) return;
+                  if (!finalizeText) {
+                    patchSending = false;
+                    return;
+                  }
 
-                  // Wait for any in-flight patch to complete before finalizing.
+                  // Wait for any in-flight patch to settle before finalizing.
+                  // This must run before patchSending is cleared so the wait is not a no-op.
                   const deadline = Date.now() + 2000;
                   while (patchSending && Date.now() < deadline) {
                     await new Promise<void>((r) => setTimeout(r, 20));
                   }
+                  patchSending = false;
                   try {
                     await patchMattermostPost(blockStreamingClient, {
                       postId: finalizeId,
