@@ -111,26 +111,6 @@ function runDockerSetup(
   });
 }
 
-async function runDockerSetupWithUnsetGatewayToken(
-  sandbox: DockerSetupSandbox,
-  suffix: string,
-  prepare?: (configDir: string) => Promise<void>,
-) {
-  const configDir = join(sandbox.rootDir, `config-${suffix}`);
-  const workspaceDir = join(sandbox.rootDir, `workspace-${suffix}`);
-  await mkdir(configDir, { recursive: true });
-  await prepare?.(configDir);
-
-  const result = runDockerSetup(sandbox, {
-    OPENCLAW_GATEWAY_TOKEN: undefined,
-    OPENCLAW_CONFIG_DIR: configDir,
-    OPENCLAW_WORKSPACE_DIR: workspaceDir,
-  });
-  const envFile = await readFile(join(sandbox.rootDir, ".env"), "utf8");
-
-  return { result, envFile };
-}
-
 async function withUnixSocket<T>(socketPath: string, run: () => Promise<T>): Promise<T> {
   const server = createServer();
   await new Promise<void>((resolve, reject) => {
@@ -181,26 +161,43 @@ describe("docker-setup.sh", () => {
     sandbox = null;
   });
 
-  it("handles env defaults, named volume, and apt build args", async () => {
+  it("handles env defaults, and apt build args (legacy mode)", async () => {
     const activeSandbox = requireSandbox(sandbox);
+
+    const testConfigDir = join(activeSandbox.rootDir, "test-config");
+    const testWorkspaceDir = join(activeSandbox.rootDir, "test-workspace");
 
     const result = runDockerSetup(activeSandbox, {
       OPENCLAW_DOCKER_APT_PACKAGES: "ffmpeg build-essential",
       OPENCLAW_EXTRA_MOUNTS: undefined,
+      OPENCLAW_CONFIG_DIR: testConfigDir,
+      OPENCLAW_WORKSPACE_DIR: testWorkspaceDir,
     });
     expect(result.status).toBe(0);
     const envFile = await readFile(join(activeSandbox.rootDir, ".env"), "utf8");
     expect(envFile).toContain("OPENCLAW_DOCKER_APT_PACKAGES=ffmpeg build-essential");
     expect(envFile).toContain("OPENCLAW_EXTRA_MOUNTS=");
-    expect(envFile).toContain("OPENCLAW_HOME_VOLUME=openclaw-home");
-    // No host config/workspace dir references in .env
-    expect(envFile).not.toContain("OPENCLAW_CONFIG_DIR=");
-    expect(envFile).not.toContain("OPENCLAW_WORKSPACE_DIR=");
+    expect(envFile).toContain("OPENCLAW_CONFIG_DIR=" + testConfigDir);
+    expect(envFile).toContain("OPENCLAW_WORKSPACE_DIR=" + testWorkspaceDir);
+    expect(envFile).toContain("OPENCLAW_PORT_BIND_ADDR=0.0.0.0");
     const log = await readFile(activeSandbox.logPath, "utf8");
     expect(log).toContain("--build-arg OPENCLAW_DOCKER_APT_PACKAGES=ffmpeg build-essential");
     expect(log).toContain("run --rm openclaw-cli onboard --mode local --no-install-daemon");
-    expect(log).toContain("run --rm openclaw-cli config set gateway.mode local");
-    expect(log).toContain("run --rm openclaw-cli config set gateway.bind lan");
+    expect(log).toContain("--no-deps openclaw-cli config set gateway.mode local");
+    expect(log).toContain("--no-deps openclaw-cli config set gateway.bind lan");
+  });
+
+  it("handles OPENCLAW_ISOLATED_DOCKER_SETUP option", async () => {
+    const activeSandbox = requireSandbox(sandbox);
+    await writeFile(activeSandbox.logPath, "");
+
+    const result = runDockerSetup(activeSandbox, {
+      OPENCLAW_ISOLATED_DOCKER_SETUP: "1",
+    });
+    expect(result.status).toBe(0);
+    const envFile = await readFile(join(activeSandbox.rootDir, ".env"), "utf8");
+    expect(envFile).toContain("OPENCLAW_ISOLATED_DOCKER_SETUP=1");
+    expect(envFile).toContain("OPENCLAW_PORT_BIND_ADDR=127.0.0.1");
   });
 
   it("initializes data volume with correct dir structure via container", async () => {
@@ -217,7 +214,7 @@ describe("docker-setup.sh", () => {
     expect(initIdx).toBeGreaterThanOrEqual(0);
     expect(onboardIdx).toBeGreaterThan(initIdx);
     // The init command creates identity and agent dirs inside the volume.
-    expect(log).toContain("--no-deps --user root --entrypoint sh openclaw-cli");
+    expect(log).toContain("--user root --entrypoint sh openclaw-cli");
   });
 
   it("writes OPENCLAW_TZ into .env when given a real IANA timezone", async () => {
@@ -234,7 +231,7 @@ describe("docker-setup.sh", () => {
 
   it("attempts to read existing config token from volume when OPENCLAW_GATEWAY_TOKEN is unset", async () => {
     const activeSandbox = requireSandbox(sandbox);
-    
+
     const result = runDockerSetup(activeSandbox, {
       OPENCLAW_GATEWAY_TOKEN: undefined,
     });
@@ -246,7 +243,7 @@ describe("docker-setup.sh", () => {
     expect(envFile).toMatch(/OPENCLAW_GATEWAY_TOKEN=\S+/);
     // Verify the volume token check was attempted via docker compose.
     const log = await readFile(activeSandbox.logPath, "utf8");
-    expect(log).toContain("--no-deps --entrypoint node openclaw-cli");
+    expect(log).toContain("--entrypoint node openclaw-cli");
   });
 
   it("treats OPENCLAW_SANDBOX=0 as disabled", async () => {

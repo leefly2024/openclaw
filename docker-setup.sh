@@ -160,7 +160,18 @@ if is_truthy_value "$RAW_SANDBOX_SETTING"; then
   SANDBOX_ENABLED="1"
 fi
 
-validate_named_volume "$HOME_VOLUME_NAME"
+OPENCLAW_CONFIG_DIR="${OPENCLAW_CONFIG_DIR:-$HOME/.openclaw}"
+OPENCLAW_WORKSPACE_DIR="${OPENCLAW_WORKSPACE_DIR:-$HOME/.openclaw/workspace}"
+
+if ! is_truthy_value "${OPENCLAW_ISOLATED_DOCKER_SETUP:-}"; then
+  validate_mount_path_value "OPENCLAW_CONFIG_DIR" "$OPENCLAW_CONFIG_DIR"
+  validate_mount_path_value "OPENCLAW_WORKSPACE_DIR" "$OPENCLAW_WORKSPACE_DIR"
+fi
+
+if [[ -n "$HOME_VOLUME_NAME" ]]; then
+  validate_named_volume "$HOME_VOLUME_NAME"
+fi
+
 if contains_disallowed_chars "$EXTRA_MOUNTS"; then
   fail "OPENCLAW_EXTRA_MOUNTS cannot contain control characters."
 fi
@@ -179,9 +190,22 @@ if [[ -n "$TIMEZONE" ]]; then
   fi
 fi
 
+export OPENCLAW_CONFIG_DIR
+export OPENCLAW_WORKSPACE_DIR
+
+if is_truthy_value "${OPENCLAW_ISOLATED_DOCKER_SETUP:-}"; then
+  export OPENCLAW_PORT_BIND_ADDR="${OPENCLAW_PORT_BIND_ADDR:-127.0.0.1}"
+else
+  export OPENCLAW_PORT_BIND_ADDR="${OPENCLAW_PORT_BIND_ADDR:-0.0.0.0}"
+  mkdir -p "$OPENCLAW_CONFIG_DIR"
+  mkdir -p "$OPENCLAW_WORKSPACE_DIR"
+  mkdir -p "$OPENCLAW_CONFIG_DIR/identity"
+  mkdir -p "$OPENCLAW_CONFIG_DIR/agents/main/agent"
+  mkdir -p "$OPENCLAW_CONFIG_DIR/agents/main/sessions"
+fi
+
 export OPENCLAW_GATEWAY_PORT="${OPENCLAW_GATEWAY_PORT:-18789}"
 export OPENCLAW_BRIDGE_PORT="${OPENCLAW_BRIDGE_PORT:-18790}"
-export OPENCLAW_PORT_BIND_ADDR="${OPENCLAW_PORT_BIND_ADDR:-127.0.0.1}"
 export OPENCLAW_GATEWAY_BIND="${OPENCLAW_GATEWAY_BIND:-lan}"
 export OPENCLAW_IMAGE="$IMAGE_NAME"
 export OPENCLAW_DOCKER_APT_PACKAGES="${OPENCLAW_DOCKER_APT_PACKAGES:-}"
@@ -230,13 +254,32 @@ write_extra_compose() {
   local home_volume="$1"
   shift
   local mount
+  local gateway_home_mount
+  local gateway_config_mount
+  local gateway_workspace_mount
 
   cat >"$EXTRA_COMPOSE_FILE" <<'YAML'
 services:
   openclaw-gateway:
     volumes:
 YAML
-  printf '      - openclaw-home:/home/node\n' >>"$EXTRA_COMPOSE_FILE"
+
+  if is_truthy_value "${OPENCLAW_ISOLATED_DOCKER_SETUP:-}"; then
+    printf '      - openclaw-home:/home/node\n' >>"$EXTRA_COMPOSE_FILE"
+  else
+    if [[ -n "$home_volume" ]]; then
+      gateway_home_mount="${home_volume}:/home/node"
+      validate_mount_spec "$gateway_home_mount"
+      printf '      - %s\n' "$gateway_home_mount" >>"$EXTRA_COMPOSE_FILE"
+    fi
+    gateway_config_mount="${OPENCLAW_CONFIG_DIR}:/home/node/.openclaw"
+    gateway_workspace_mount="${OPENCLAW_WORKSPACE_DIR}:/home/node/.openclaw/workspace"
+    validate_mount_spec "$gateway_config_mount"
+    validate_mount_spec "$gateway_workspace_mount"
+    printf '      - %s\n' "$gateway_config_mount" >>"$EXTRA_COMPOSE_FILE"
+    printf '      - %s\n' "$gateway_workspace_mount" >>"$EXTRA_COMPOSE_FILE"
+  fi
+
   for mount in "$@"; do
     validate_mount_spec "$mount"
     printf '      - %s\n' "$mount" >>"$EXTRA_COMPOSE_FILE"
@@ -246,17 +289,36 @@ YAML
   openclaw-cli:
     volumes:
 YAML
-  printf '      - openclaw-home:/home/node\n' >>"$EXTRA_COMPOSE_FILE"
+
+  if is_truthy_value "${OPENCLAW_ISOLATED_DOCKER_SETUP:-}"; then
+    printf '      - openclaw-home:/home/node\n' >>"$EXTRA_COMPOSE_FILE"
+  else
+    if [[ -n "$home_volume" ]]; then
+      printf '      - %s\n' "$gateway_home_mount" >>"$EXTRA_COMPOSE_FILE"
+    fi
+    printf '      - %s\n' "$gateway_config_mount" >>"$EXTRA_COMPOSE_FILE"
+    printf '      - %s\n' "$gateway_workspace_mount" >>"$EXTRA_COMPOSE_FILE"
+  fi
+
   for mount in "$@"; do
     validate_mount_spec "$mount"
     printf '      - %s\n' "$mount" >>"$EXTRA_COMPOSE_FILE"
   done
 
-  cat >>"$EXTRA_COMPOSE_FILE" <<YAML
+  if is_truthy_value "${OPENCLAW_ISOLATED_DOCKER_SETUP:-}"; then
+    cat >>"$EXTRA_COMPOSE_FILE" <<YAML
 volumes:
   openclaw-home:
     name: ${home_volume}
 YAML
+  else
+    if [[ -n "$home_volume" && "$home_volume" != *"/"* ]]; then
+      cat >>"$EXTRA_COMPOSE_FILE" <<YAML
+volumes:
+  ${home_volume}:
+YAML
+    fi
+  fi
 }
 
 # When sandbox is requested, ensure Docker CLI build arg is set for local builds.
@@ -336,6 +398,9 @@ upsert_env() {
 }
 
 upsert_env "$ENV_FILE" \
+  OPENCLAW_CONFIG_DIR \
+  OPENCLAW_WORKSPACE_DIR \
+  OPENCLAW_ISOLATED_DOCKER_SETUP \
   OPENCLAW_GATEWAY_PORT \
   OPENCLAW_BRIDGE_PORT \
   OPENCLAW_PORT_BIND_ADDR \
@@ -533,7 +598,12 @@ fi
 echo ""
 echo "Gateway running with host port mapping."
 echo "Access from tailnet devices via the host's tailnet IP."
-echo "Data volume: $HOME_VOLUME_NAME"
+if is_truthy_value "${OPENCLAW_SAFE_DOCKER_SETUP:-}"; then
+  echo "Data volume: $HOME_VOLUME_NAME"
+else
+  echo "Config: $OPENCLAW_CONFIG_DIR"
+  echo "Workspace: $OPENCLAW_WORKSPACE_DIR"
+fi
 echo "Token: $OPENCLAW_GATEWAY_TOKEN"
 echo "Port bind address: $OPENCLAW_PORT_BIND_ADDR"
 echo ""
