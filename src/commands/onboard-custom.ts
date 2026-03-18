@@ -616,7 +616,7 @@ export function applyCustomApiConfig(params: ApplyCustomApiConfigParams): Custom
   const existingProvider = providers[providerId];
   const existingModels = Array.isArray(existingProvider?.models) ? existingProvider.models : [];
   const hasModel = existingModels.some((model) => model.id === modelId);
-  const isLikelyReasoningModel = isAzure && /\b(o1|o3|o4)\b/i.test(modelId);
+  const isLikelyReasoningModel = isAzure && /\b(o[134]|gpt-([5-9]|\d{2,}))\b/i.test(modelId);
   const nextModel = isAzure
     ? {
         id: modelId,
