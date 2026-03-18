@@ -93,6 +93,7 @@ function createOAuthHandler(region: MiniMaxRegion) {
                     id: "MiniMax-M2.5",
                     name: "MiniMax M2.5",
                     input: ["text"],
+                    reasoning: true,
                   }),
                   buildModelDefinition({
                     id: "MiniMax-M2.5-highspeed",
