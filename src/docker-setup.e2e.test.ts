@@ -36,6 +36,10 @@ if [[ "\${1:-}" == "compose" ]]; then
     echo "compose-fail $*" >>"$log"
     exit 1
   fi
+  if [[ "$*" == *'process.stdout.write'* ]]; then
+    # Mock containerized config token read by targeting host-side OPENCLAW_CONFIG_DIR.
+    node -e 'try{const c=JSON.parse(require("node:fs").readFileSync(process.env.OPENCLAW_CONFIG_DIR+"/openclaw.json","utf8"));const t=c?.gateway?.auth?.token;if(typeof t==="string"&&t.trim().length>0)process.stdout.write(t.trim())}catch{}'
+  fi
   echo "compose $*" >>"$log"
   exit 0
 fi
