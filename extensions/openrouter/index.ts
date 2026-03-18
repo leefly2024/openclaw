@@ -132,6 +132,15 @@ export default definePluginEntry({
         openAiCompatTurnValidation: false,
         geminiThoughtSignatureSanitization: true,
         geminiThoughtSignatureModelHints: ["gemini"],
+        transcriptToolCallIdModelHints: [
+          "mistral",
+          "mixtral",
+          "codestral",
+          "pixtral",
+          "devstral",
+          "ministral",
+          "mistralai",
+        ],
       },
       normalizeResolvedModel: ({ modelId, model }) =>
         isXaiOpenRouterModel(modelId) ? applyXaiModelCompat(model) : undefined,
