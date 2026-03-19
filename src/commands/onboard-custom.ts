@@ -203,7 +203,7 @@ function resolveUniqueEndpointId(params: {
   if (
     !existing?.baseUrl ||
     existing.baseUrl === params.baseUrl ||
-    hasSameHost(existing.baseUrl, params.baseUrl)
+    (isAzureUrl(params.baseUrl) && hasSameHost(existing.baseUrl, params.baseUrl))
   ) {
     return { providerId: normalized, renamed: false };
   }
@@ -658,6 +658,7 @@ export function applyCustomApiConfig(params: ApplyCustomApiConfigParams): Custom
               ...model,
               ...nextModel,
               contextWindow: normalizeContextWindowForCustomModel(model.contextWindow),
+              maxTokens: model.maxTokens ?? nextModel.maxTokens,
             }
           : model,
       )
