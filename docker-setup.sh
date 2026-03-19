@@ -64,7 +64,7 @@ migrate_legacy_host_data() {
 
   local has_isolated_config
   has_isolated_config="$(
-    docker compose "${COMPOSE_ARGS[@]}" run --rm --no-deps --entrypoint node openclaw-cli \
+    docker compose "${COMPOSE_ARGS[@]}" -f "$BRIDGE_OVERRIDE_FILE" run --rm --no-deps --entrypoint node openclaw-cli \
       -e 'try{require("node:fs").accessSync("/home/node/.openclaw/openclaw.json");process.stdout.write("1")}catch{}' \
       2>/dev/null || true
   )"
@@ -74,7 +74,7 @@ migrate_legacy_host_data() {
   fi
 
   echo "==> Migrating legacy configurations to isolated Docker volume"
-  docker compose "${COMPOSE_ARGS[@]}" run --rm --no-deps --user root \
+  docker compose "${COMPOSE_ARGS[@]}" -f "$BRIDGE_OVERRIDE_FILE" run --rm --no-deps --user root \
     -v "${host_config}:/tmp/host_config:ro" \
     -v "${host_workspace}:/tmp/host_workspace:ro" \
     --entrypoint sh openclaw-cli -c \
