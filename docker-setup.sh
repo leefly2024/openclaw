@@ -45,7 +45,7 @@ is_truthy_value() {
 read_config_gateway_token() {
   # Read token from the named volume via a temporary container.
   # Returns empty if the volume doesn't exist yet or has no config.
-  docker compose "${COMPOSE_ARGS[@]}" run --rm --entrypoint node openclaw-cli \
+  docker compose "${COMPOSE_ARGS[@]}" -f "$BRIDGE_OVERRIDE_FILE" run --rm --no-deps --entrypoint node openclaw-cli \
     -e 'try{const c=JSON.parse(require("node:fs").readFileSync("/home/node/.openclaw/openclaw.json","utf8"));const t=c?.gateway?.auth?.token;if(typeof t==="string"&&t.trim().length>0)process.stdout.write(t.trim())}catch{}' \
     2>/dev/null || true
 }
@@ -638,7 +638,7 @@ fi
 echo ""
 echo "Gateway running with host port mapping."
 echo "Access from tailnet devices via the host's tailnet IP."
-if is_truthy_value "${OPENCLAW_SAFE_DOCKER_SETUP:-}"; then
+if is_truthy_value "${OPENCLAW_ISOLATED_DOCKER_SETUP:-}"; then
   echo "Data volume: $HOME_VOLUME_NAME"
 else
   echo "Config: $OPENCLAW_CONFIG_DIR"
