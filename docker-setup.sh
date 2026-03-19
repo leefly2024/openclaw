@@ -280,7 +280,8 @@ services:
 YAML
 
   if is_truthy_value "${OPENCLAW_ISOLATED_DOCKER_SETUP:-}"; then
-    printf '      - openclaw-home:/home/node\n' >>"$EXTRA_COMPOSE_FILE"
+    printf '      - openclaw-home:/home/node/.openclaw\n' >>"$EXTRA_COMPOSE_FILE"
+    printf '      - openclaw-workspace:/home/node/.openclaw/workspace\n' >>"$EXTRA_COMPOSE_FILE"
   else
     if [[ -n "$home_volume" ]]; then
       gateway_home_mount="${home_volume}:/home/node"
@@ -306,7 +307,8 @@ YAML
 YAML
 
   if is_truthy_value "${OPENCLAW_ISOLATED_DOCKER_SETUP:-}"; then
-    printf '      - openclaw-home:/home/node\n' >>"$EXTRA_COMPOSE_FILE"
+    printf '      - openclaw-home:/home/node/.openclaw\n' >>"$EXTRA_COMPOSE_FILE"
+    printf '      - openclaw-workspace:/home/node/.openclaw/workspace\n' >>"$EXTRA_COMPOSE_FILE"
   else
     if [[ -n "$home_volume" ]]; then
       printf '      - %s\n' "$gateway_home_mount" >>"$EXTRA_COMPOSE_FILE"
@@ -325,6 +327,8 @@ YAML
 volumes:
   openclaw-home:
     name: ${home_volume}
+  openclaw-workspace:
+    name: ${home_volume}-workspace
 YAML
   else
     if [[ -n "$home_volume" && "$home_volume" != *"/"* ]]; then
@@ -373,8 +377,6 @@ COMPOSE_HINT="docker compose"
 for compose_file in "${COMPOSE_FILES[@]}"; do
   COMPOSE_HINT+=" -f ${compose_file}"
 done
-
-migrate_legacy_host_data
 
 if [[ -z "${OPENCLAW_GATEWAY_TOKEN:-}" ]]; then
   EXISTING_CONFIG_TOKEN="$(read_config_gateway_token || true)"
@@ -474,6 +476,8 @@ else
     exit 1
   fi
 fi
+
+migrate_legacy_host_data
 
 # Ensure bind-mounted data directories are writable by the container's `node`
 # user (uid 1000). Host-created dirs inherit the host user's uid which may
