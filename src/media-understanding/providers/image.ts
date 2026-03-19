@@ -8,6 +8,7 @@ import {
 } from "../../agents/model-auth.js";
 import { normalizeModelRef } from "../../agents/model-selection.js";
 import { ensureOpenClawModelsJson } from "../../agents/models-config.js";
+import { resolveProviderAttributionHeaders } from "../../agents/provider-attribution.js";
 import { coerceImageAssistantText } from "../../agents/tools/image-tool.helpers.js";
 import type {
   ImageDescriptionRequest,
@@ -188,9 +189,11 @@ export async function describeImagesWithModel(
   }
 
   const context = buildImageContext(prompt, params.images);
+  const attributionHeaders = resolveProviderAttributionHeaders(model.provider);
   const message = await complete(model, context, {
     apiKey,
     maxTokens: resolveImageToolMaxTokens(model.maxTokens, params.maxTokens ?? 512),
+    ...(attributionHeaders ? { headers: attributionHeaders } : {}),
   });
   const text = coerceImageAssistantText({
     message,
