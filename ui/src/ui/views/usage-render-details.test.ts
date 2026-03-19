@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { formatCost } from "./usage-metrics.ts";
 import {
   computeFilteredUsage,
   CHART_BAR_WIDTH_RATIO,
@@ -132,5 +133,31 @@ describe("chart bar sizing", () => {
         expect(barGap).toBeGreaterThanOrEqual(0);
       }
     }
+  });
+});
+
+describe("usage cost formatting", () => {
+  it("preserves sub-cent cache costs instead of rounding them to zero", () => {
+    expect(formatCost(0.0047)).toBe("$0.0047");
+  });
+
+  it("renders exactly zero as $0.00", () => {
+    expect(formatCost(0)).toBe("$0.00");
+  });
+
+  it("keeps three decimals for costs below one dollar by default", () => {
+    expect(formatCost(0.125)).toBe("$0.125");
+  });
+
+  it("uses two decimals for costs at or above one dollar", () => {
+    expect(formatCost(1.5)).toBe("$1.50");
+  });
+
+  it("allows explicit precision overrides for derived metrics", () => {
+    expect(formatCost(0.125, 4)).toBe("$0.1250");
+  });
+
+  it("falls back to a zero-dollar string for invalid values", () => {
+    expect(formatCost(Number.NaN)).toBe("$0.00");
   });
 });
