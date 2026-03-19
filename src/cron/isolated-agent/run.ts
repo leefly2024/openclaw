@@ -412,12 +412,21 @@ export async function runCronIsolatedAgentTurn(params: {
   if (!modelOverride && !hooksGmailModelApplied) {
     const sessionModelOverride = cronSession.sessionEntry.modelOverride?.trim();
     if (sessionModelOverride) {
-      const sessionProviderOverride =
-        cronSession.sessionEntry.providerOverride?.trim() || resolvedDefault.provider;
+      const sessionProviderOverride = cronSession.sessionEntry.providerOverride?.trim();
+      // When a provider override is set, always prepend it.  When absent,
+      // prefix the default provider only when the model ID contains slashes
+      // (e.g. "@cf/openai/gpt-oss-20b") so parseModelRef doesn't split on
+      // the wrong delimiter.  Slash-free strings are left bare so alias
+      // resolution in resolveAllowedModelRef still works.  #18556
+      const raw = sessionProviderOverride
+        ? `${sessionProviderOverride}/${sessionModelOverride}`
+        : sessionModelOverride.includes("/")
+          ? `${resolvedDefault.provider}/${sessionModelOverride}`
+          : sessionModelOverride;
       const resolvedSessionOverride = resolveAllowedModelRef({
         cfg: cfgWithAgentDefaults,
         catalog: await loadCatalog(),
-        raw: `${sessionProviderOverride}/${sessionModelOverride}`,
+        raw,
         defaultProvider: resolvedDefault.provider,
         defaultModel: resolvedDefault.model,
       });
