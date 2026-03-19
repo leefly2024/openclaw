@@ -50,6 +50,44 @@ read_config_gateway_token() {
     2>/dev/null || true
 }
 
+migrate_legacy_host_data() {
+  if ! is_truthy_value "${OPENCLAW_ISOLATED_DOCKER_SETUP:-}"; then
+    return 0
+  fi
+
+  local host_config="${OPENCLAW_CONFIG_DIR:-$HOME/.openclaw}"
+  local host_workspace="${OPENCLAW_WORKSPACE_DIR:-$HOME/.openclaw/workspace}"
+
+  if [[ ! -f "$host_config/openclaw.json" ]]; then
+    return 0
+  fi
+
+  local has_isolated_config
+  has_isolated_config="$(
+    docker compose "${COMPOSE_ARGS[@]}" run --rm --no-deps --entrypoint node openclaw-cli \
+      -e 'try{require("node:fs").accessSync("/home/node/.openclaw/openclaw.json");process.stdout.write("1")}catch{}' \
+      2>/dev/null || true
+  )"
+
+  if [[ "$has_isolated_config" == "1" ]]; then
+    return 0
+  fi
+
+  echo "==> Migrating legacy configurations to isolated Docker volume"
+  docker compose "${COMPOSE_ARGS[@]}" run --rm --no-deps --user root \
+    -v "${host_config}:/tmp/host_config:ro" \
+    -v "${host_workspace}:/tmp/host_workspace:ro" \
+    --entrypoint sh openclaw-cli -c \
+    'mkdir -p /home/node/.openclaw/workspace; \
+     [ -d /tmp/host_config ] && cp -R /tmp/host_config/. /home/node/.openclaw/ 2>/dev/null || true; \
+     [ -d /tmp/host_workspace ] && cp -R /tmp/host_workspace/. /home/node/.openclaw/workspace/ 2>/dev/null || true; \
+     chown -R node:node /home/node/.openclaw; \
+     [ -d /home/node/.openclaw/workspace/.openclaw ] && chown -R node:node /home/node/.openclaw/workspace/.openclaw || true'
+     
+  echo "Migration complete."
+  echo ""
+}
+
 read_env_gateway_token() {
   local env_path="$1"
   local line=""
@@ -335,6 +373,8 @@ COMPOSE_HINT="docker compose"
 for compose_file in "${COMPOSE_FILES[@]}"; do
   COMPOSE_HINT+=" -f ${compose_file}"
 done
+
+migrate_legacy_host_data
 
 if [[ -z "${OPENCLAW_GATEWAY_TOKEN:-}" ]]; then
   EXISTING_CONFIG_TOKEN="$(read_config_gateway_token || true)"
