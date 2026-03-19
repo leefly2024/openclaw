@@ -6,7 +6,7 @@ COMPOSE_FILE="$ROOT_DIR/docker-compose.yml"
 EXTRA_COMPOSE_FILE="$ROOT_DIR/docker-compose.extra.yml"
 IMAGE_NAME="${OPENCLAW_IMAGE:-openclaw:local}"
 EXTRA_MOUNTS="${OPENCLAW_EXTRA_MOUNTS:-}"
-HOME_VOLUME_NAME="${OPENCLAW_HOME_VOLUME:-openclaw-home}"
+HOME_VOLUME_NAME="${OPENCLAW_HOME_VOLUME:-}"
 RAW_SANDBOX_SETTING="${OPENCLAW_SANDBOX:-}"
 SANDBOX_ENABLED=""
 DOCKER_SOCKET_PATH="${OPENCLAW_DOCKER_SOCKET:-}"
@@ -163,12 +163,7 @@ validate_mount_path_value() {
   fi
 }
 
-validate_named_volume() {
-  local value="$1"
-  if [[ ! "$value" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
-    fail "OPENCLAW_HOME_VOLUME must match [A-Za-z0-9][A-Za-z0-9_.-]* when using a named volume."
-  fi
-}
+
 
 validate_mount_spec() {
   local mount="$1"
@@ -206,9 +201,7 @@ if ! is_truthy_value "${OPENCLAW_ISOLATED_DOCKER_SETUP:-}"; then
   validate_mount_path_value "OPENCLAW_WORKSPACE_DIR" "$OPENCLAW_WORKSPACE_DIR"
 fi
 
-if [[ -n "$HOME_VOLUME_NAME" ]]; then
-  validate_named_volume "$HOME_VOLUME_NAME"
-fi
+
 
 if contains_disallowed_chars "$EXTRA_MOUNTS"; then
   fail "OPENCLAW_EXTRA_MOUNTS cannot contain control characters."
@@ -233,6 +226,9 @@ export OPENCLAW_WORKSPACE_DIR
 
 if is_truthy_value "${OPENCLAW_ISOLATED_DOCKER_SETUP:-}"; then
   export OPENCLAW_PORT_BIND_ADDR="${OPENCLAW_PORT_BIND_ADDR:-127.0.0.1}"
+  if [[ -z "$HOME_VOLUME_NAME" ]]; then
+    HOME_VOLUME_NAME="openclaw-home"
+  fi
 else
   export OPENCLAW_PORT_BIND_ADDR="${OPENCLAW_PORT_BIND_ADDR:-0.0.0.0}"
   mkdir -p "$OPENCLAW_CONFIG_DIR" 2>/dev/null || true

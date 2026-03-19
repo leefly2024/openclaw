@@ -428,7 +428,7 @@ describe("docker-setup.sh", () => {
     });
 
     expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("OPENCLAW_HOME_VOLUME must match");
+    expect(result.stderr).toContain("Invalid mount format");
   });
 
   it("rejects OPENCLAW_TZ values that are not present in zoneinfo", async () => {
