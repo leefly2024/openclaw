@@ -35,7 +35,10 @@ import {
   fetchMattermostChannel,
   fetchMattermostMe,
   fetchMattermostUser,
+  fetchMattermostUserTeams,
+  deleteMattermostPost,
   normalizeMattermostBaseUrl,
+  patchMattermostPost,
   sendMattermostTyping,
   updateMattermostPost,
   type MattermostChannel,
@@ -1395,12 +1398,285 @@ export async function monitorMattermostProvider(opts: MonitorMattermostOpts = {}
         },
       },
     });
+    // ── P4: Edit-in-place streaming state ──────────────────────────────────────
+    // Uses onPartialReply (full cumulative text each tick) + 200ms throttled
+    // setInterval to progressively edit a single Mattermost post in-place.
+    let streamMessageId: string | null = null;
+    let pendingPatchText = "";
+    let lastSentText = "";
+    let patchInterval: ReturnType<typeof setInterval> | null = null;
+    let patchSending = false; // prevents concurrent network calls
+    // Count of turns already posted via streaming (flushed at assistant message boundaries).
+    // Used to skip re-delivery of those turns in the final reply array.
+    let streamedTurnCount = 0;
+    const STREAM_PATCH_INTERVAL_MS = 200;
+
+    // Edit-in-place streaming is opt-in: only activate when blockStreaming is
+    // explicitly true. When the config key is absent (undefined) we leave the
+    // agent's blockStreamingDefault in place and do not inject onPartialReply.
+    const streamingEnabled = account.blockStreaming === true;
+    const blockStreamingClient =
+      streamingEnabled && baseUrl && botToken
+        ? createMattermostClient({ baseUrl, botToken })
+        : null;
+
+    const stopPatchInterval = () => {
+      if (patchInterval) {
+        clearInterval(patchInterval);
+        patchInterval = null;
+      }
+    };
+
+    const flushPendingPatch = async () => {
+      stopPatchInterval();
+      if (!blockStreamingClient) return;
+      // Wait for any in-flight interval tick to settle before flushing.
+      // Without this, an interval tick that set lastSentText synchronously but hasn't
+      // completed the async send yet would cause flushPendingPatch to exit early
+      // (text === lastSentText guard), leaving streamMessageId null and causing
+      // final delivery to fall through to a new post instead of patching in place.
+      const deadline = Date.now() + 2000;
+      while (patchSending && Date.now() < deadline) {
+        await new Promise<void>((r) => setTimeout(r, 20));
+      }
+      const rawText = pendingPatchText;
+      if (!rawText) return;
+      // Truncate to textLimit so intermediate patches never exceed the server limit.
+      // Final delivery applies full chunking; streaming posts only need the first chunk.
+      const text = rawText.length > textLimit ? rawText.slice(0, textLimit) : rawText;
+      // Guard on the truncated text so long replies (past textLimit) do not keep
+      // re-patching with the same truncated content every 200 ms and hit rate limits.
+      if (text === lastSentText) return;
+      if (!streamMessageId) {
+        try {
+          const result = await sendMessageMattermost(to, text, {
+            accountId: account.accountId,
+            replyToId: effectiveReplyToId,
+          });
+          streamMessageId = result.messageId;
+          lastSentText = text;
+          runtime.log?.(`stream-patch started ${streamMessageId}`);
+        } catch (err) {
+          logVerboseMessage(`mattermost stream-patch flush send failed: ${String(err)}`);
+        }
+      } else {
+        try {
+          await patchMattermostPost(blockStreamingClient, {
+            postId: streamMessageId,
+            message: text,
+          });
+          lastSentText = text;
+          runtime.log?.(`stream-patch flushed ${streamMessageId}`);
+        } catch (err) {
+          logVerboseMessage(`mattermost stream-patch flush failed: ${String(err)}`);
+        }
+      }
+    };
+
+    const schedulePatch = (fullText: string) => {
+      if (!blockStreamingClient) return;
+      pendingPatchText = fullText;
+      if (patchInterval) return;
+      patchInterval = setInterval(() => {
+        const rawText = pendingPatchText;
+        if (!rawText || patchSending) return;
+        // Truncate to textLimit so intermediate patches never exceed the server limit.
+        const text = rawText.length > textLimit ? rawText.slice(0, textLimit) : rawText;
+        // Guard on the truncated text so long replies (past textLimit) do not keep
+        // re-patching with the same truncated content every 200 ms and hit rate limits.
+        if (text === lastSentText) return;
+        patchSending = true;
+        void (async () => {
+          try {
+            if (!streamMessageId) {
+              try {
+                const result = await sendMessageMattermost(to, text, {
+                  accountId: account.accountId,
+                  replyToId: effectiveReplyToId,
+                });
+                streamMessageId = result.messageId;
+                lastSentText = text;
+                runtime.log?.(`stream-patch started ${streamMessageId}`);
+              } catch (err) {
+                logVerboseMessage(`mattermost stream-patch send failed: ${String(err)}`);
+              }
+            } else {
+              try {
+                await patchMattermostPost(blockStreamingClient, {
+                  postId: streamMessageId,
+                  message: text,
+                });
+                lastSentText = text;
+                runtime.log?.(`stream-patch edited ${streamMessageId}`);
+              } catch (err) {
+                logVerboseMessage(`mattermost stream-patch edit failed: ${String(err)}`);
+              }
+            }
+          } finally {
+            patchSending = false;
+          }
+        })();
+      }, STREAM_PATCH_INTERVAL_MS);
+    };
+    // ── End P4 streaming state ────────────────────────────────────────────────
+
     const { dispatcher, replyOptions, markDispatchIdle } =
       core.channel.reply.createReplyDispatcherWithTyping({
         ...replyPipeline,
         humanDelay: core.channel.reply.resolveHumanDelayConfig(cfg, route.agentId),
         typingCallbacks,
-        deliver: async (payload: ReplyPayload) => {
+        deliver: async (payload: ReplyPayload, info) => {
+          const isFinal = info.kind === "final";
+
+          // Skip turns that were already posted via streaming.
+          // onAssistantMessageStart flushes each completed turn's streaming message
+          // before the next turn starts. The core still returns all turns as final
+          // replies, so we skip the ones we already delivered.
+          if (isFinal && streamedTurnCount > 0) {
+            streamedTurnCount--;
+            runtime.log?.(
+              `stream-patch skipping already-delivered turn (${streamedTurnCount} remaining)`,
+            );
+            return;
+          }
+
+          // Compute reply target divergence before flushing, so we don't
+          // accidentally create a preview post in the wrong thread on flush.
+          const finalReplyToId = resolveMattermostReplyRootId({
+            threadRootId: effectiveReplyToId,
+            replyToId: payload.replyToId,
+          });
+          const replyTargetDiverged =
+            finalReplyToId !== effectiveReplyToId && payload.replyToId != null;
+
+          // Flush any pending partial-reply patch before final delivery —
+          // but only when the reply stays in the same thread as the preview post.
+          if (isFinal && blockStreamingClient && !replyTargetDiverged) {
+            await flushPendingPatch();
+          }
+
+          // Final + streaming active: patch the streamed message with authoritative
+          // complete text, or fall back to a new message (with orphan cleanup).
+          // (When replyTargetDiverged the preview is cleaned up further below.)
+          if (isFinal && streamMessageId && payload.text && !replyTargetDiverged) {
+            const text = core.channel.text.convertMarkdownTables(payload.text, tableMode);
+            try {
+              await patchMattermostPost(blockStreamingClient!, {
+                postId: streamMessageId,
+                message: text,
+              });
+              runtime.log?.(`stream-patch final edit ${streamMessageId}`);
+            } catch (err) {
+              logVerboseMessage(
+                `mattermost stream-patch final edit failed: ${String(err)}, sending new message`,
+              );
+              const orphanId = streamMessageId;
+              streamMessageId = null;
+              // Deliver the fallback message first. Only delete the orphaned
+              // stream post after we know the replacement was successfully sent —
+              // if delivery also fails the user keeps the partial preview rather
+              // than losing all visible output.
+              await deliverMattermostReplyPayload({
+                core,
+                cfg,
+                payload,
+                to,
+                accountId: account.accountId,
+                agentId: route.agentId,
+                replyToId: resolveMattermostReplyRootId({
+                  threadRootId: effectiveReplyToId,
+                  replyToId: payload.replyToId,
+                }),
+                textLimit,
+                tableMode,
+                sendMessage: sendMessageMattermost,
+              });
+              // Fallback succeeded — now clean up the orphaned partial.
+              try {
+                await deleteMattermostPost(blockStreamingClient!, orphanId);
+              } catch {
+                // Ignore — the complete message was already delivered.
+              }
+              return;
+            }
+            // Successful final patch: reset all streaming state.
+            streamMessageId = null;
+            pendingPatchText = "";
+            lastSentText = "";
+            patchSending = false;
+            // If the final payload carries media attachments, deliver them as
+            // follow-up posts (the in-place patch only updates the text post).
+            const hasMedia = payload.mediaUrls?.length || payload.mediaUrl;
+            if (hasMedia) {
+              await deliverMattermostReplyPayload({
+                core,
+                cfg,
+                payload: { ...payload, text: "" },
+                to,
+                accountId: account.accountId,
+                agentId: route.agentId,
+                replyToId: resolveMattermostReplyRootId({
+                  threadRootId: effectiveReplyToId,
+                  replyToId: payload.replyToId,
+                }),
+                textLimit,
+                tableMode,
+                sendMessage: sendMessageMattermost,
+              });
+            }
+            return;
+          }
+
+          if (isFinal) {
+            stopPatchInterval();
+            // Capture and clear the stream ID so normal delivery below can proceed.
+            // streamMessageId is non-null here when:
+            //   (a) reply target diverged — orphan needs delete-after-delivery below, or
+            //   (b) final payload has no text (media-only) — streamed preview is orphaned.
+            const orphanedStreamId = streamMessageId;
+            streamMessageId = null;
+            pendingPatchText = "";
+            lastSentText = "";
+            patchSending = false;
+
+            // Media-only final with an existing stream post: delete the orphaned
+            // text-preview now (before media delivery) so the channel does not show
+            // stale partial text alongside the attachment.
+            if (orphanedStreamId && !replyTargetDiverged && !payload.text) {
+              try {
+                await deleteMattermostPost(blockStreamingClient!, orphanedStreamId);
+              } catch {
+                // Ignore — media delivery still proceeds.
+              }
+            }
+
+            if (!orphanedStreamId || !replyTargetDiverged) {
+              // No divergence (or no stream post) — fall through to normal delivery.
+            } else {
+              // Divergent target: deliver to the correct thread first, then clean
+              // up the orphan. If delivery fails the user keeps the partial preview.
+              await deliverMattermostReplyPayload({
+                core,
+                cfg,
+                payload,
+                to,
+                accountId: account.accountId,
+                agentId: route.agentId,
+                replyToId: finalReplyToId,
+                textLimit,
+                tableMode,
+                sendMessage: sendMessageMattermost,
+              });
+              try {
+                await deleteMattermostPost(blockStreamingClient!, orphanedStreamId);
+              } catch {
+                // Ignore — the complete message was already delivered.
+              }
+              return;
+            }
+          }
+
+          // Normal delivery — streaming not active or non-final partial.
           await deliverMattermostReplyPayload({
             core,
             cfg,
@@ -1427,6 +1703,21 @@ export async function monitorMattermostProvider(opts: MonitorMattermostOpts = {}
       dispatcher,
       onSettled: () => {
         markDispatchIdle();
+        // Ensure streaming state is cleaned up even when the dispatcher exits
+        // without calling deliver() (e.g. silent / heartbeat / empty payloads).
+        // Without this, a streamed preview post would be left orphaned in the
+        // channel if the model's normalized output is suppressed.
+        if (streamMessageId && blockStreamingClient) {
+          stopPatchInterval();
+          const orphanId = streamMessageId;
+          streamMessageId = null;
+          pendingPatchText = "";
+          lastSentText = "";
+          patchSending = false;
+          void deleteMattermostPost(blockStreamingClient, orphanId).catch(() => {
+            // Ignore — best-effort orphan cleanup.
+          });
+        }
       },
       run: () =>
         core.channel.reply.dispatchReplyFromConfig({
@@ -1435,8 +1726,75 @@ export async function monitorMattermostProvider(opts: MonitorMattermostOpts = {}
           dispatcher,
           replyOptions: {
             ...replyOptions,
-            disableBlockStreaming:
-              typeof account.blockStreaming === "boolean" ? !account.blockStreaming : undefined,
+            // Use onPartialReply (full cumulative text) for edit-in-place streaming.
+            onPartialReply: blockStreamingClient
+              ? (payload: ReplyPayload) => {
+                  const rawText = payload.text ?? "";
+                  const fullText = core.channel.text.convertMarkdownTables(rawText, tableMode);
+                  if (fullText) {
+                    schedulePatch(fullText);
+                  }
+                }
+              : undefined,
+            // Finalize the current streaming message when a new assistant turn starts
+            // (after a tool call). This ensures each turn gets its own streamed post
+            // instead of overwriting the previous one. See GH issue #43020.
+            onAssistantMessageStart: blockStreamingClient
+              ? async () => {
+                  if (!streamMessageId) return;
+
+                  // Stop interval immediately to prevent further patches to the old message.
+                  stopPatchInterval();
+
+                  // Capture state before reset so we can finalize the old message async.
+                  const finalizeId = streamMessageId;
+                  const finalizeText = pendingPatchText;
+
+                  // Reset text state immediately so new onPartialReply calls create a
+                  // fresh message for the next turn. Keep patchSending as-is until
+                  // after the wait loop below — clearing it first would make the wait
+                  // a no-op and allow the old in-flight PATCH to overwrite the post
+                  // after the finalization PATCH completes.
+                  streamMessageId = null;
+                  pendingPatchText = "";
+                  lastSentText = "";
+                  // Guard: pendingPatchText is set only by the interval which requires
+                  // non-empty text, so finalizeText is always non-empty here in practice.
+                  if (!finalizeText) {
+                    patchSending = false;
+                    return;
+                  }
+
+                  // Wait for any in-flight patch to settle before finalizing.
+                  // This must run before patchSending is cleared so the wait is not a no-op.
+                  const deadline = Date.now() + 2000;
+                  while (patchSending && Date.now() < deadline) {
+                    await new Promise<void>((r) => setTimeout(r, 20));
+                  }
+                  patchSending = false;
+                  try {
+                    await patchMattermostPost(blockStreamingClient, {
+                      postId: finalizeId,
+                      message: finalizeText,
+                    });
+                    // Increment only after a successful patch so deliver() only
+                    // skips this turn if we know the complete text is visible.
+                    // If the patch fails, deliver() falls back to normal re-delivery.
+                    streamedTurnCount++;
+                    runtime.log?.(`stream-patch finalized turn ${finalizeId}`);
+                  } catch (err) {
+                    logVerboseMessage(
+                      `mattermost stream-patch turn finalize failed: ${String(err)}`,
+                    );
+                  }
+                }
+              : undefined,
+            // Disable core block streaming since we handle streaming via onPartialReply.
+            disableBlockStreaming: blockStreamingClient
+              ? true
+              : typeof account.blockStreaming === "boolean"
+                ? !account.blockStreaming
+                : undefined,
             onModelSelected,
           },
         }),
