@@ -656,7 +656,7 @@ export function applyCustomApiConfig(params: ApplyCustomApiConfigParams): Custom
         model.id === modelId
           ? {
               ...model,
-              ...nextModel,
+              ...(isAzure ? nextModel : {}),
               contextWindow: normalizeContextWindowForCustomModel(model.contextWindow),
               maxTokens: model.maxTokens ?? nextModel.maxTokens,
             }
