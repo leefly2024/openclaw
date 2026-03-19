@@ -165,6 +165,17 @@ validate_mount_path_value() {
 
 
 
+validate_named_volume() {
+  local value="$1"
+  # Let Docker handle raw bind paths natively
+  if [[ "$value" == /* || "$value" == ./* || "$value" == ../* || "$value" == ~/* ]]; then
+    return 0
+  fi
+  if [[ ! "$value" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    fail "OPENCLAW_HOME_VOLUME must match [A-Za-z0-9][A-Za-z0-9_.-]* when using a named volume."
+  fi
+}
+
 validate_mount_spec() {
   local mount="$1"
   if contains_disallowed_chars "$mount"; then
@@ -202,6 +213,10 @@ if ! is_truthy_value "${OPENCLAW_ISOLATED_DOCKER_SETUP:-}"; then
 fi
 
 
+
+if [[ -n "$HOME_VOLUME_NAME" ]]; then
+  validate_named_volume "$HOME_VOLUME_NAME"
+fi
 
 if contains_disallowed_chars "$EXTRA_MOUNTS"; then
   fail "OPENCLAW_EXTRA_MOUNTS cannot contain control characters."
