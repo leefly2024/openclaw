@@ -79,6 +79,14 @@ function transformAzureConfigUrl(baseUrl: string): string {
   return `${base}/openai/v1`;
 }
 
+function hasSameHost(a: string, b: string): boolean {
+  try {
+    return new URL(a).hostname.toLowerCase() === new URL(b).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 export type CustomApiCompatibility = "openai" | "anthropic";
 type CustomApiCompatibilityChoice = CustomApiCompatibility | "unknown";
 export type CustomApiResult = {
@@ -192,7 +200,11 @@ function resolveUniqueEndpointId(params: {
 }) {
   const normalized = normalizeEndpointId(params.requestedId) || "custom";
   const existing = params.providers[normalized];
-  if (!existing?.baseUrl || existing.baseUrl === params.baseUrl) {
+  if (
+    !existing?.baseUrl ||
+    existing.baseUrl === params.baseUrl ||
+    hasSameHost(existing.baseUrl, params.baseUrl)
+  ) {
     return { providerId: normalized, renamed: false };
   }
   let suffix = 2;
