@@ -1,5 +1,6 @@
 import type { Api, Model } from "@mariozechner/pi-ai";
 import type { ModelCompatConfig } from "../config/types.models.js";
+import { normalizeProviderId } from "./provider-id.js";
 
 export const XAI_TOOL_SCHEMA_PROFILE = "xai";
 export const HTML_ENTITY_TOOL_CALL_ARGUMENTS_ENCODING = "html-entities";
@@ -86,6 +87,36 @@ function isAnthropicMessagesModel(model: Model<Api>): model is Model<"anthropic-
   return model.api === "anthropic-messages";
 }
 
+function shouldKeepStreamingUsageOptInDisabled(model: Model<"openai-completions">): boolean {
+  const provider = normalizeProviderId(model.provider);
+  return (
+    provider === "moonshot" ||
+    provider === "modelstudio" ||
+    usesLegacyAzureChatCompletionsApiVersion(model.baseUrl)
+  );
+}
+
+function usesLegacyAzureChatCompletionsApiVersion(baseUrl: string | undefined): boolean {
+  if (!baseUrl) {
+    return false;
+  }
+  try {
+    const url = new URL(baseUrl);
+    const host = url.hostname.toLowerCase();
+    if (!host.endsWith(".services.ai.azure.com") && !host.endsWith(".openai.azure.com")) {
+      return false;
+    }
+    const apiVersion = url.searchParams.get("api-version")?.trim().toLowerCase();
+    if (!apiVersion) {
+      return false;
+    }
+    const date = /^(\d{4}-\d{2}-\d{2})/.exec(apiVersion)?.[1];
+    return !!date && date < "2024-09-01";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * pi-ai constructs the Anthropic API endpoint as `${baseUrl}/v1/messages`.
  * If a user configures `baseUrl` with a trailing `/v1` (e.g. the previously
@@ -114,12 +145,15 @@ export function normalizeModelCompat(model: Model<Api>): Model<Api> {
     return model;
   }
 
-  // The `developer` role and stream usage chunks are OpenAI-native behaviors.
-  // Many OpenAI-compatible backends reject `developer` and/or emit usage-only
-  // chunks that break strict parsers expecting choices[0]. Additionally, the
-  // `strict` boolean inside tools validation is rejected by several providers
-  // causing tool calls to be ignored. For non-native openai-completions endpoints,
-  // default these compat flags off unless explicitly opted in.
+  // The `developer` role and JSON `strict` mode are OpenAI-native behaviors
+  // that many OpenAI-compatible backends reject. For non-native
+  // openai-completions endpoints, default those flags off unless explicitly
+  // opted in.
+  //
+  // Streaming usage stays enabled by default because pi-ai already requests
+  // `stream_options: { include_usage: true }` and correctly handles the final
+  // usage-only SSE chunk. Providers that reject that chunk can still opt out
+  // with `compat.supportsUsageInStreaming: false`.
   const compat = model.compat ?? undefined;
   // When baseUrl is empty the pi-ai library defaults to api.openai.com, so
   // leave compat unchanged and let default native behavior apply.
@@ -129,6 +163,7 @@ export function normalizeModelCompat(model: Model<Api>): Model<Api> {
   }
   const forcedDeveloperRole = compat?.supportsDeveloperRole === true;
   const hasStreamingUsageOverride = compat?.supportsUsageInStreaming !== undefined;
+  const defaultStreamingUsage = shouldKeepStreamingUsageOptInDisabled(model) ? false : true;
   const targetStrictMode = compat?.supportsStrictMode ?? false;
   if (
     compat?.supportsDeveloperRole !== undefined &&
@@ -145,12 +180,12 @@ export function normalizeModelCompat(model: Model<Api>): Model<Api> {
       ? {
           ...compat,
           supportsDeveloperRole: forcedDeveloperRole || false,
-          ...(hasStreamingUsageOverride ? {} : { supportsUsageInStreaming: false }),
+          ...(hasStreamingUsageOverride ? {} : { supportsUsageInStreaming: defaultStreamingUsage }),
           supportsStrictMode: targetStrictMode,
         }
       : {
           supportsDeveloperRole: false,
-          supportsUsageInStreaming: false,
+          supportsUsageInStreaming: defaultStreamingUsage,
           supportsStrictMode: false,
         },
   } as typeof model;
