@@ -7,7 +7,7 @@ import {
   clearPluginManifestRegistryCache,
   type PluginManifestRegistry,
 } from "../plugins/manifest-registry.js";
-import { validateConfigObject } from "./config.js";
+import { validateConfigObject, validateConfigObjectWithPlugins } from "./config.js";
 import { applyPluginAutoEnable } from "./plugin-auto-enable.js";
 
 const tempDirs: string[] = [];
@@ -36,15 +36,46 @@ function makeTempDir() {
   return dir;
 }
 
-function writePluginManifestFixture(params: { rootDir: string; id: string; channels: string[] }) {
+function writePluginManifestFixture(params: { rootDir: string; id: string; channels?: string[] }) {
   mkdirSafe(params.rootDir);
+  const manifest: Record<string, unknown> = {
+    id: params.id,
+    configSchema: { type: "object" },
+  };
+  if (params.channels) {
+    manifest.channels = params.channels;
+  }
   fs.writeFileSync(
     path.join(params.rootDir, "openclaw.plugin.json"),
+    JSON.stringify(manifest, null, 2),
+    "utf-8",
+  );
+  fs.writeFileSync(path.join(params.rootDir, "index.ts"), "export default {}", "utf-8");
+}
+
+function writePackageChannelFixture(params: {
+  rootDir: string;
+  packageName: string;
+  channelId: string;
+  channelLabel?: string;
+}) {
+  mkdirSafe(params.rootDir);
+  fs.writeFileSync(
+    path.join(params.rootDir, "package.json"),
     JSON.stringify(
       {
-        id: params.id,
-        channels: params.channels,
-        configSchema: { type: "object" },
+        name: params.packageName,
+        version: "1.0.0",
+        openclaw: {
+          channel: {
+            id: params.channelId,
+            label: params.channelLabel ?? params.channelId,
+            blurb: "fixture channel",
+          },
+          install: {
+            npmSpec: params.packageName,
+          },
+        },
       },
       null,
       2,
@@ -500,6 +531,264 @@ describe("applyPluginAutoEnable", () => {
 
       expect(result.config.plugins?.entries?.["apn-channel"]?.enabled).toBe(true);
       expect(result.config.plugins?.entries?.apn).toBeUndefined();
+    });
+
+    it("uses catalog plugin ids when manifest registry channel mappings are stale", () => {
+      const stateDir = makeTempDir();
+      const pluginDir = path.join(stateDir, "extensions", "wecom-openclaw-plugin");
+      writePluginManifestFixture({
+        rootDir: pluginDir,
+        id: "wecom-openclaw-plugin",
+        // Keep the on-disk manifest schema-valid for config validation; the injected
+        // manifestRegistry below intentionally simulates the stale startup snapshot
+        // where channel mappings have not been populated yet.
+        channels: ["wecom"],
+      });
+      writePackageChannelFixture({
+        rootDir: pluginDir,
+        packageName: "@wecom/wecom-openclaw-plugin",
+        channelId: "wecom",
+        channelLabel: "WeCom",
+      });
+
+      const env = {
+        ...process.env,
+        OPENCLAW_HOME: undefined,
+        OPENCLAW_STATE_DIR: stateDir,
+        CLAWDBOT_STATE_DIR: undefined,
+        OPENCLAW_BUNDLED_PLUGINS_DIR: "/nonexistent/bundled/plugins",
+      };
+      const result = applyPluginAutoEnable({
+        config: {
+          channels: { wecom: { corpId: "wx-demo" } },
+        },
+        env,
+        // Simulate a startup registry snapshot that knows the plugin id but
+        // has not populated its channel->plugin mapping yet.
+        manifestRegistry: makeRegistry([{ id: "wecom-openclaw-plugin", channels: [] }]),
+      });
+
+      expect(result.config.plugins?.entries?.["wecom-openclaw-plugin"]?.enabled).toBe(true);
+      expect(result.config.plugins?.entries?.wecom).toBeUndefined();
+      expect(result.changes.join("\n")).toContain("wecom configured, enabled automatically.");
+
+      const validated = validateConfigObjectWithPlugins(result.config, { env });
+      expect(validated.ok).toBe(true);
+    });
+
+    it("uses catalog plugin ids from plugins.load.paths when registry mappings are missing", () => {
+      const pluginRoot = makeTempDir();
+      writePluginManifestFixture({
+        rootDir: pluginRoot,
+        id: "wecom-openclaw-plugin",
+      });
+      writePackageChannelFixture({
+        rootDir: pluginRoot,
+        packageName: "@wecom/wecom-openclaw-plugin",
+        channelId: "wecom",
+        channelLabel: "WeCom",
+      });
+
+      const result = applyPluginAutoEnable({
+        config: {
+          channels: { wecom: { corpId: "wx-demo" } },
+          plugins: {
+            load: {
+              paths: [pluginRoot],
+            },
+          },
+        },
+        env: {
+          ...process.env,
+          OPENCLAW_BUNDLED_PLUGINS_DIR: "/nonexistent/bundled/plugins",
+        },
+        manifestRegistry: makeRegistry([{ id: "wecom-openclaw-plugin", channels: [] }]),
+      });
+
+      expect(result.config.plugins?.entries?.["wecom-openclaw-plugin"]?.enabled).toBe(true);
+      expect(result.config.plugins?.entries?.wecom).toBeUndefined();
+    });
+
+    it("prefers bundled plugin ids over non-explicit global duplicates", () => {
+      const stateDir = makeTempDir();
+      const bundledDir = makeTempDir();
+      const globalPluginDir = path.join(stateDir, "extensions", "shared-global-plugin");
+      writePluginManifestFixture({
+        rootDir: globalPluginDir,
+        id: "shared-global-plugin",
+      });
+      writePackageChannelFixture({
+        rootDir: globalPluginDir,
+        packageName: "@test/shared-global-plugin",
+        channelId: "shared-channel",
+        channelLabel: "Shared Channel",
+      });
+
+      const bundledPluginDir = path.join(bundledDir, "shared-bundled-plugin");
+      writePluginManifestFixture({
+        rootDir: bundledPluginDir,
+        id: "shared-bundled-plugin",
+      });
+      writePackageChannelFixture({
+        rootDir: bundledPluginDir,
+        packageName: "@test/shared-bundled-plugin",
+        channelId: "shared-channel",
+        channelLabel: "Shared Channel",
+      });
+
+      const env = {
+        ...process.env,
+        OPENCLAW_HOME: undefined,
+        OPENCLAW_STATE_DIR: stateDir,
+        CLAWDBOT_STATE_DIR: undefined,
+        OPENCLAW_BUNDLED_PLUGINS_DIR: bundledDir,
+      };
+      const result = applyPluginAutoEnable({
+        config: {
+          channels: { "shared-channel": { token: "demo" } },
+        },
+        env,
+        manifestRegistry: makeRegistry([
+          { id: "shared-global-plugin", channels: [] },
+          { id: "shared-bundled-plugin", channels: [] },
+        ]),
+      });
+
+      expect(result.config.plugins?.entries?.["shared-bundled-plugin"]?.enabled).toBe(true);
+      expect(result.config.plugins?.entries?.["shared-global-plugin"]).toBeUndefined();
+    });
+
+    it("prefers explicit installed global duplicates over bundled plugin ids", () => {
+      const stateDir = makeTempDir();
+      const bundledDir = makeTempDir();
+      const globalPluginDir = path.join(stateDir, "extensions", "shared-global-plugin");
+      writePluginManifestFixture({
+        rootDir: globalPluginDir,
+        id: "shared-global-plugin",
+      });
+      writePackageChannelFixture({
+        rootDir: globalPluginDir,
+        packageName: "@test/shared-global-plugin",
+        channelId: "shared-channel",
+        channelLabel: "Shared Channel",
+      });
+
+      const bundledPluginDir = path.join(bundledDir, "shared-bundled-plugin");
+      writePluginManifestFixture({
+        rootDir: bundledPluginDir,
+        id: "shared-bundled-plugin",
+      });
+      writePackageChannelFixture({
+        rootDir: bundledPluginDir,
+        packageName: "@test/shared-bundled-plugin",
+        channelId: "shared-channel",
+        channelLabel: "Shared Channel",
+      });
+
+      const env = {
+        ...process.env,
+        OPENCLAW_HOME: undefined,
+        OPENCLAW_STATE_DIR: stateDir,
+        CLAWDBOT_STATE_DIR: undefined,
+        OPENCLAW_BUNDLED_PLUGINS_DIR: bundledDir,
+      };
+      const result = applyPluginAutoEnable({
+        config: {
+          channels: { "shared-channel": { token: "demo" } },
+          plugins: {
+            installs: {
+              "shared-global-plugin": {
+                installPath: globalPluginDir,
+                source: "path",
+              },
+            },
+          },
+        },
+        env,
+        manifestRegistry: makeRegistry([
+          { id: "shared-global-plugin", channels: [] },
+          { id: "shared-bundled-plugin", channels: [] },
+        ]),
+      });
+
+      expect(result.config.plugins?.entries?.["shared-global-plugin"]?.enabled).toBe(true);
+      expect(result.config.plugins?.entries?.["shared-bundled-plugin"]).toBeUndefined();
+    });
+
+    it("applies preferOver using channel ids even when plugin ids differ", () => {
+      const preferredRoot = makeTempDir();
+      writePluginManifestFixture({
+        rootDir: preferredRoot,
+        id: "preferred-plugin",
+      });
+      writePackageChannelFixture({
+        rootDir: preferredRoot,
+        packageName: "@test/preferred-plugin",
+        channelId: "preferred-channel",
+        channelLabel: "Preferred",
+      });
+      const preferredPackageJsonPath = path.join(preferredRoot, "package.json");
+      const preferredPackageJson = JSON.parse(
+        fs.readFileSync(preferredPackageJsonPath, "utf-8"),
+      ) as Record<string, unknown>;
+      fs.writeFileSync(
+        preferredPackageJsonPath,
+        JSON.stringify(
+          {
+            ...preferredPackageJson,
+            openclaw: {
+              ...(preferredPackageJson.openclaw as Record<string, unknown>),
+              channel: {
+                ...((preferredPackageJson.openclaw as Record<string, unknown>).channel as Record<
+                  string,
+                  unknown
+                >),
+                preferOver: ["secondary-channel"],
+              },
+            },
+          },
+          null,
+          2,
+        ),
+        "utf-8",
+      );
+
+      const secondaryRoot = makeTempDir();
+      writePluginManifestFixture({
+        rootDir: secondaryRoot,
+        id: "secondary-plugin",
+      });
+      writePackageChannelFixture({
+        rootDir: secondaryRoot,
+        packageName: "@test/secondary-plugin",
+        channelId: "secondary-channel",
+        channelLabel: "Secondary",
+      });
+
+      const result = applyPluginAutoEnable({
+        config: {
+          channels: {
+            "preferred-channel": { token: "preferred" },
+            "secondary-channel": { token: "secondary" },
+          },
+          plugins: {
+            load: {
+              paths: [preferredRoot, secondaryRoot],
+            },
+          },
+        },
+        env: {
+          ...process.env,
+          OPENCLAW_BUNDLED_PLUGINS_DIR: "/nonexistent/bundled/plugins",
+        },
+        manifestRegistry: makeRegistry([
+          { id: "preferred-plugin", channels: [] },
+          { id: "secondary-plugin", channels: [] },
+        ]),
+      });
+
+      expect(result.config.plugins?.entries?.["preferred-plugin"]?.enabled).toBe(true);
+      expect(result.config.plugins?.entries?.["secondary-plugin"]?.enabled).toBeUndefined();
     });
   });
 });
