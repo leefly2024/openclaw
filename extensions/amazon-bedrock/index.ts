@@ -1,4 +1,5 @@
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
+import { normalizeProviderId } from "openclaw/plugin-sdk/provider-models";
 import {
   createBedrockNoCacheWrapper,
   isAnthropicBedrockModel,
@@ -17,8 +18,26 @@ export default definePluginEntry({
       label: "Amazon Bedrock",
       docsPath: "/providers/models",
       auth: [],
-      wrapStreamFn: ({ modelId, streamFn }) =>
-        isAnthropicBedrockModel(modelId) ? streamFn : createBedrockNoCacheWrapper(streamFn),
+      wrapStreamFn: ({ modelId, config, streamFn }) => {
+        // Look up model name from provider config for inference profile detection.
+        // Use normalized key matching so aliases like "bedrock" / "aws-bedrock" are found.
+        let modelName: string | undefined;
+        const providers = config?.models?.providers;
+        if (providers) {
+          for (const [key, value] of Object.entries(providers)) {
+            if (normalizeProviderId(key) !== PROVIDER_ID) continue;
+            const models = (value as { models?: Array<{ id?: string; name?: string }> })?.models;
+            const modelDef = models?.find((m) => m.id === modelId);
+            if (modelDef?.name) {
+              modelName = modelDef.name;
+              break;
+            }
+          }
+        }
+        return isAnthropicBedrockModel(modelId, modelName)
+          ? streamFn
+          : createBedrockNoCacheWrapper(streamFn);
+      },
       resolveDefaultThinkingLevel: ({ modelId }) =>
         CLAUDE_46_MODEL_RE.test(modelId.trim()) ? "adaptive" : undefined,
     });
