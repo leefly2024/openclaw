@@ -235,11 +235,11 @@ if is_truthy_value "${OPENCLAW_ISOLATED_DOCKER_SETUP:-}"; then
   export OPENCLAW_PORT_BIND_ADDR="${OPENCLAW_PORT_BIND_ADDR:-127.0.0.1}"
 else
   export OPENCLAW_PORT_BIND_ADDR="${OPENCLAW_PORT_BIND_ADDR:-0.0.0.0}"
-  mkdir -p "$OPENCLAW_CONFIG_DIR"
-  mkdir -p "$OPENCLAW_WORKSPACE_DIR"
-  mkdir -p "$OPENCLAW_CONFIG_DIR/identity"
-  mkdir -p "$OPENCLAW_CONFIG_DIR/agents/main/agent"
-  mkdir -p "$OPENCLAW_CONFIG_DIR/agents/main/sessions"
+  mkdir -p "$OPENCLAW_CONFIG_DIR" 2>/dev/null || true
+  mkdir -p "$OPENCLAW_WORKSPACE_DIR" 2>/dev/null || true
+  mkdir -p "$OPENCLAW_CONFIG_DIR/identity" 2>/dev/null || true
+  mkdir -p "$OPENCLAW_CONFIG_DIR/agents/main/agent" 2>/dev/null || true
+  mkdir -p "$OPENCLAW_CONFIG_DIR/agents/main/sessions" 2>/dev/null || true
 fi
 
 export OPENCLAW_GATEWAY_PORT="${OPENCLAW_GATEWAY_PORT:-18789}"
