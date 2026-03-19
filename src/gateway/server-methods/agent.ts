@@ -16,7 +16,11 @@ import {
   type SessionEntry,
   updateSessionStore,
 } from "../../config/sessions.js";
-import { registerAgentRunContext } from "../../infra/agent-events.js";
+import {
+  getAgentRunContext,
+  getRunIdsBySessionKey,
+  registerAgentRunContext,
+} from "../../infra/agent-events.js";
 import {
   resolveAgentDeliveryPlan,
   resolveAgentOutboundTarget,
@@ -67,6 +71,34 @@ import { normalizeRpcAttachmentsToChatAttachments } from "./attachment-normalize
 import type { GatewayRequestHandlerOptions, GatewayRequestHandlers } from "./types.js";
 
 const RESET_COMMAND_RE = /^\/(new|reset)(?:\s+([\s\S]*))?$/i;
+
+/**
+ * Returns true when a reconnecting client is allowed to receive backfilled
+ * tool/thinking events for an existing run.
+ *
+ * Mirrors the ownership logic in canRequesterAbortChatRun (chat.ts):
+ * - If the run recorded no owner at all, any client on the same session key
+ *   may reattach (operator token / password auth without device identity).
+ * - If owner info was recorded, at least one identifier (connId or deviceId)
+ *   must match the reconnecting client.
+ */
+function isBackfillAuthorized(
+  ownerConnId: string | undefined,
+  ownerDeviceId: string | undefined,
+  connId: string | undefined,
+  deviceId: string | undefined,
+): boolean {
+  if (!ownerConnId && !ownerDeviceId) {
+    return true;
+  }
+  if (ownerConnId && connId && ownerConnId === connId) {
+    return true;
+  }
+  if (ownerDeviceId && deviceId && ownerDeviceId === deviceId) {
+    return true;
+  }
+  return false;
+}
 
 function resolveSenderIsOwnerFromClient(client: GatewayRequestHandlerOptions["client"]): boolean {
   const scopes = Array.isArray(client?.connect?.scopes) ? client.connect.scopes : [];
@@ -268,6 +300,48 @@ export const agentHandlers: GatewayRequestHandlers = {
     const inputProvenance = normalizeInputProvenance(request.inputProvenance);
     const cached = context.dedupe.get(`agent:${idem}`);
     if (cached) {
+      // Register the reconnecting client as a stream recipient before returning
+      // the cached response, mirroring what chat.send does for in_flight runs.
+      // The run may still be executing (dedupe is written at accept time, not
+      // completion), so a page-refresh or reconnect replaying the same
+      // idempotencyKey must still receive live tool/thinking events.
+      const connIdReconnect = typeof client?.connId === "string" ? client.connId : undefined;
+      const deviceIdReconnect = client?.connect?.device?.id?.trim() || undefined;
+      const runCtx = getAgentRunContext(idem);
+      if (connIdReconnect && runCtx && runCtx.isControlUiVisible !== false) {
+        const runSessionKey = runCtx.sessionKey;
+        if (isBackfillAuthorized(runCtx.ownerConnId, runCtx.ownerDeviceId, connIdReconnect, deviceIdReconnect)) {
+          if (hasGatewayClientCap(client?.connect?.caps, GATEWAY_CLIENT_CAPS.THINKING_EVENTS)) {
+            context.registerThinkingEventRecipient(idem, connIdReconnect);
+            // Also backfill other visible runs in the same session.
+            if (runSessionKey) {
+              for (const [activeRunId, active] of getRunIdsBySessionKey(runSessionKey)) {
+                if (
+                  activeRunId !== idem &&
+                  active.isControlUiVisible !== false &&
+                  isBackfillAuthorized(active.ownerConnId, active.ownerDeviceId, connIdReconnect, deviceIdReconnect)
+                ) {
+                  context.registerThinkingEventRecipient(activeRunId, connIdReconnect);
+                }
+              }
+            }
+          }
+          if (hasGatewayClientCap(client?.connect?.caps, GATEWAY_CLIENT_CAPS.TOOL_EVENTS)) {
+            context.registerToolEventRecipient(idem, connIdReconnect);
+            if (runSessionKey) {
+              for (const [activeRunId, active] of getRunIdsBySessionKey(runSessionKey)) {
+                if (
+                  activeRunId !== idem &&
+                  active.isControlUiVisible !== false &&
+                  isBackfillAuthorized(active.ownerConnId, active.ownerDeviceId, connIdReconnect, deviceIdReconnect)
+                ) {
+                  context.registerToolEventRecipient(activeRunId, connIdReconnect);
+                }
+              }
+            }
+          }
+        }
+      }
       respond(cached.ok, cached.payload, cached.error, {
         cached: true,
       });
@@ -513,18 +587,60 @@ export const agentHandlers: GatewayRequestHandlers = {
 
     const runId = idem;
     const connId = typeof client?.connId === "string" ? client.connId : undefined;
+    const deviceId = client?.connect?.device?.id?.trim() || undefined;
+    // Record the initiating connection on the run context so late-join backfill
+    // can verify ownership before subscribing a new connId to this run's streams.
+    if (connId || deviceId) {
+      registerAgentRunContext(runId, { ownerConnId: connId, ownerDeviceId: deviceId });
+    }
     const wantsToolEvents = hasGatewayClientCap(
       client?.connect?.caps,
       GATEWAY_CLIENT_CAPS.TOOL_EVENTS,
     );
     if (connId && wantsToolEvents) {
       context.registerToolEventRecipient(runId, connId);
-      // Register for any other active runs *in the same session* so
-      // late-joining clients (e.g. page refresh mid-response) receive
-      // in-progress tool events without leaking cross-session data.
-      for (const [activeRunId, active] of context.chatAbortControllers) {
-        if (activeRunId !== runId && active.sessionKey === requestedSessionKey) {
-          context.registerToolEventRecipient(activeRunId, connId);
+      // Backfill registration for other active agent runs in the same session
+      // (late-joining / page-refresh case). Use getRunIdsBySessionKey so that
+      // agent runs — which are tracked in AgentRunContext rather than
+      // chatAbortControllers — are correctly discovered.
+      // Use resolvedSessionKey (the canonical form) because that is what
+      // registerAgentRunContext stores; requestedSessionKey may differ by case
+      // or alias and would silently miss every in-progress run.
+      // Skip runs marked isControlUiVisible:false — those are external-channel
+      // turns whose tool/thinking output must not reach WebSocket clients.
+      // Guard resolvedSessionKey: without a session, getRunIdsBySessionKey("")
+      // would match every sessionless in-flight run and cross-attach streams.
+      if (resolvedSessionKey) {
+        for (const [activeRunId, active] of getRunIdsBySessionKey(resolvedSessionKey)) {
+          if (
+            activeRunId !== runId &&
+            active.isControlUiVisible !== false &&
+            isBackfillAuthorized(active.ownerConnId, active.ownerDeviceId, connId, deviceId)
+          ) {
+            context.registerToolEventRecipient(activeRunId, connId);
+          }
+        }
+      }
+    }
+    const wantsThinkingEvents = hasGatewayClientCap(
+      client?.connect?.caps,
+      GATEWAY_CLIENT_CAPS.THINKING_EVENTS,
+    );
+    if (connId && wantsThinkingEvents) {
+      context.registerThinkingEventRecipient(runId, connId);
+      // Same backfill via AgentRunContext registry — chatAbortControllers only
+      // tracks chat.send runs and would silently miss any in-progress agent run.
+      // Use resolvedSessionKey for the same canonical-form reason as above.
+      // Same isControlUiVisible and resolvedSessionKey guards as tool-events loop.
+      if (resolvedSessionKey) {
+        for (const [activeRunId, active] of getRunIdsBySessionKey(resolvedSessionKey)) {
+          if (
+            activeRunId !== runId &&
+            active.isControlUiVisible !== false &&
+            isBackfillAuthorized(active.ownerConnId, active.ownerDeviceId, connId, deviceId)
+          ) {
+            context.registerThinkingEventRecipient(activeRunId, connId);
+          }
         }
       }
     }
