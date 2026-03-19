@@ -2,7 +2,11 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { type FSWatcher } from "chokidar";
-import { resolveAgentDir, resolveAgentWorkspaceDir } from "../agents/agent-scope.js";
+import {
+  resolveAgentConfig,
+  resolveAgentDir,
+  resolveAgentWorkspaceDir,
+} from "../agents/agent-scope.js";
 import type { ResolvedMemorySearchConfig } from "../agents/memory-search.js";
 import { resolveMemorySearchConfig } from "../agents/memory-search.js";
 import type { OpenClawConfig } from "../config/config.js";
@@ -42,12 +46,36 @@ const log = createSubsystemLogger("memory");
 const INDEX_CACHE = new Map<string, MemoryIndexManager>();
 const INDEX_CACHE_PENDING = new Map<string, Promise<MemoryIndexManager>>();
 
+function buildMemoryManagerCacheKey(params: {
+  baseKey: string;
+  explicitTimeoutKey: string;
+  provider: EmbeddingProvider | null;
+}): string {
+  const timeoutKey =
+    params.provider && params.provider.id !== "local" ? params.explicitTimeoutKey : "ignored";
+  return `${params.baseKey}:batch-timeout-override:${timeoutKey}`;
+}
+
+function resolveExplicitRemoteBatchTimeoutMinutes(
+  cfg: OpenClawConfig,
+  agentId: string,
+): number | null {
+  const defaultsTimeoutMinutes = cfg.agents?.defaults?.memorySearch?.remote?.batch?.timeoutMinutes;
+  const overrideTimeoutMinutes = resolveAgentConfig(cfg, agentId)?.memorySearch?.remote?.batch
+    ?.timeoutMinutes;
+  const resolvedTimeoutMinutes =
+    typeof overrideTimeoutMinutes === "number" ? overrideTimeoutMinutes : defaultsTimeoutMinutes;
+  return typeof resolvedTimeoutMinutes === "number" && Number.isFinite(resolvedTimeoutMinutes)
+    ? resolvedTimeoutMinutes
+    : null;
+}
+
 export async function closeAllMemoryIndexManagers(): Promise<void> {
   const pending = Array.from(INDEX_CACHE_PENDING.values());
   if (pending.length > 0) {
     await Promise.allSettled(pending);
   }
-  const managers = Array.from(INDEX_CACHE.values());
+  const managers = Array.from(new Set(INDEX_CACHE.values()));
   INDEX_CACHE.clear();
   for (const manager of managers) {
     try {
@@ -87,6 +115,7 @@ export class MemoryIndexManager extends MemoryManagerEmbeddingOps implements Mem
     concurrency: number;
     pollIntervalMs: number;
     timeoutMs: number;
+    timeoutOverrideMs?: number;
   };
   protected batchFailureCount = 0;
   protected batchFailureLastError?: string;
@@ -143,7 +172,16 @@ export class MemoryIndexManager extends MemoryManagerEmbeddingOps implements Mem
       return null;
     }
     const workspaceDir = resolveAgentWorkspaceDir(cfg, agentId);
-    const key = `${agentId}:${workspaceDir}:${JSON.stringify(settings)}`;
+    const explicitRemoteBatchTimeoutMinutes = resolveExplicitRemoteBatchTimeoutMinutes(
+      cfg,
+      agentId,
+    );
+    const explicitTimeoutKey =
+      explicitRemoteBatchTimeoutMinutes === null
+        ? "none"
+        : String(explicitRemoteBatchTimeoutMinutes);
+    const baseKey = `${agentId}:${workspaceDir}:${JSON.stringify(settings)}`;
+    const key = `${baseKey}:batch-timeout-override:${explicitTimeoutKey}`;
     const existing = INDEX_CACHE.get(key);
     if (existing) {
       return existing;
@@ -163,12 +201,18 @@ export class MemoryIndexManager extends MemoryManagerEmbeddingOps implements Mem
         fallback: settings.fallback,
         local: settings.local,
       });
-      const refreshed = INDEX_CACHE.get(key);
+      const finalKey = buildMemoryManagerCacheKey({
+        baseKey,
+        explicitTimeoutKey,
+        provider: providerResult.provider,
+      });
+      const refreshed = INDEX_CACHE.get(finalKey);
       if (refreshed) {
+        INDEX_CACHE.set(key, refreshed);
         return refreshed;
       }
       const manager = new MemoryIndexManager({
-        cacheKey: key,
+        cacheKey: finalKey,
         cfg,
         agentId,
         workspaceDir,
@@ -176,7 +220,10 @@ export class MemoryIndexManager extends MemoryManagerEmbeddingOps implements Mem
         providerResult,
         purpose: params.purpose,
       });
-      INDEX_CACHE.set(key, manager);
+      INDEX_CACHE.set(finalKey, manager);
+      if (finalKey !== key) {
+        INDEX_CACHE.set(key, manager);
+      }
       return manager;
     })();
     INDEX_CACHE_PENDING.set(key, createPromise);
@@ -835,6 +882,10 @@ export class MemoryIndexManager extends MemoryManagerEmbeddingOps implements Mem
       } catch {}
     }
     this.db.close();
-    INDEX_CACHE.delete(this.cacheKey);
+    for (const [key, manager] of INDEX_CACHE.entries()) {
+      if (manager === this) {
+        INDEX_CACHE.delete(key);
+      }
+    }
   }
 }
